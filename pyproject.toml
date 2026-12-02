@@ -23,5 +23,11 @@ dependencies = [
 # default install. uv run --extra no-aec daemon.py --no-aec
 no-aec = ["pipecat-ai[local]>=1.13.0"]
 
+[tool.uv]
+# misaki[en] pulls phonemizer-fork and kokoro-onnx pulls phonemizer: both install the same `phonemizer` module, so
+# whichever installs last overwrites the other's files. The fork only existed until upstream added
+# EspeakWrapper.set_data_path (3.4.0), so leave it out and keep upstream for both.
+exclude-dependencies = ["phonemizer-fork"]
+
 [tool.uv.sources]
 en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }
