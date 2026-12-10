@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import failure
+from backchannel import is_backchannel
 from mute import MUTE
 import numpy as np
 from loguru import logger
@@ -23,10 +24,14 @@ from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     InputAudioRawFrame,
+    InterimTranscriptionFrame,
     InterruptionFrame,
     OutputAudioRawFrame,
     StartFrame,
     TranscriptionFrame,
+    UserStartedSpeakingFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
 from pipecat.audio.vad.silero import SileroVADAnalyzer
@@ -36,7 +41,10 @@ from pipecat.services.whisper.stt import WhisperSTTServiceMLX
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
+from pipecat.turns.types import ProcessFrameResult
+from pipecat.turns.user_start.base_user_turn_start_strategy import BaseUserTurnStartStrategy
 from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import TurnAnalyzerUserTurnStopStrategy
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.types import assert_given, require_given
 
@@ -466,6 +474,112 @@ class QuestionEndsTurn(TurnAnalyzerUserTurnStopStrategy):
         await super()._handle_transcription(frame)
 
 
+class KeepTalkingStart(BaseUserTurnStartStrategy):
+    """When your turn starts, and so when voice stops talking (#67).
+
+    While voice is quiet, as soon as the VAD hears you (pipecat's own VAD start). While it speaks, the VAD alone
+    no longer stops it: "mm-hm" or "okay okay" would. It stops when what you say is more than a backchannel:
+    - a draft of your words (InterimTranscriber, every DRAFT_SECS while voice speaks) has a word that isn't one;
+    - or you keep talking past LONG_SECS, whatever the words: no backchannel lasts that long;
+    - or Whisper's final words aren't one (a short "Just a sec." can end before either of those).
+    A backchannel is dropped before it gets here (BackchannelFilter), so voice keeps talking and nothing answers it.
+    Any transcription starts the turn too, as pipecat's TranscriptionUserTurnStartStrategy does.
+    """
+
+    LONG_SECS = 1.2  # this much of your speech over voice stops it, words or not: a long "mm-hm" or "okay okay" is ~0.95 s
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._bot_speaking = False
+        self._pending = False  # you started talking over voice, and it hasn't stopped for you (yet)
+        self._timer: asyncio.Task | None = None
+
+    async def handle_user_turn_started(self):
+        self._pending = False
+        await self._cancel_timer()
+
+    async def cleanup(self):
+        await super().cleanup()
+        await self._cancel_timer()
+
+    async def _cancel_timer(self):
+        if self._timer:
+            await self.task_manager.cancel_task(self._timer)
+            self._timer = None
+
+    async def _start(self, why: str) -> ProcessFrameResult:
+        if self._pending:
+            logger.info(f"[barge] voice stops for you: {why}")
+        await self.trigger_user_turn_started()
+        return ProcessFrameResult.STOP
+
+    async def _long(self, secs: float):
+        await asyncio.sleep(secs)
+        self._timer = None
+        if self._pending:
+            await self._start(f"you kept talking for {self.LONG_SECS:.1f}s")
+
+    async def process_frame(self, frame: Frame) -> ProcessFrameResult:
+        if isinstance(frame, BotStartedSpeakingFrame):
+            self._bot_speaking = True
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            self._bot_speaking = False
+        elif isinstance(frame, VADUserStartedSpeakingFrame):
+            if not self._bot_speaking:
+                self._pending = False  # an earlier backchannel's, dropped before it got here
+                return await self._start("you started talking")
+            self._pending = True  # the VAD heard start_secs of you already
+            await self._cancel_timer()
+            self._timer = self.task_manager.create_task(self._long(max(0.0, self.LONG_SECS - frame.start_secs)), f"{self}::long")
+        elif isinstance(frame, VADUserStoppedSpeakingFrame):
+            await self._cancel_timer()  # short: the words decide, the draft's or Whisper's
+        elif isinstance(frame, InterimTranscriptionFrame):
+            if self._pending and decisive(frame.text):
+                return await self._start(f"the draft has more than a backchannel ({frame.text.strip()!r})")
+        elif isinstance(frame, TranscriptionFrame):
+            return await self._start(f"you said {frame.text.strip()!r}")
+        return ProcessFrameResult.CONTINUE
+
+
+def decisive(draft: str) -> bool:
+    """A draft that says you mean to interrupt: words, not a backchannel, not what Whisper invents from echo."""
+    norm = " ".join("".join(c for c in draft.lower() if c.isalpha() or c == " ").split())
+    return bool(norm) and norm not in HALLUCINATIONS and not is_backchannel(draft)
+
+
+def turn_strategies() -> UserTurnStrategies:
+    """The user turn's: KeepTalkingStart starts it, smart-turn (or a question) ends it."""
+    return UserTurnStrategies(start=[KeepTalkingStart()], stop=[QuestionEndsTurn()])
+
+
+class BackchannelFilter(FrameProcessor):
+    """Drops what you said over voice when it was only a backchannel ("mm-hm", "okay okay"; #67), so voice keeps
+    talking and nothing answers it. Only an utterance that started while voice spoke, and didn't stop it: once
+    voice stopped for you (KeepTalkingStart), even "okay" is your turn. Before SaidSoFar, so it never shows in
+    the panel either. The VAD's and voice's frames come up from the aggregator and the speaker."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._bot_speaking = False
+        self._over_voice = False  # this utterance started while voice spoke, and hasn't stopped it
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, BotStartedSpeakingFrame):
+            self._bot_speaking = True
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            self._bot_speaking = False
+        elif isinstance(frame, VADUserStartedSpeakingFrame):
+            self._over_voice = self._bot_speaking
+        elif isinstance(frame, UserStartedSpeakingFrame):
+            self._over_voice = False
+        elif isinstance(frame, TranscriptionFrame) and self._over_voice and is_backchannel(frame.text):
+            logger.info(f"[barge] a backchannel, voice keeps talking: {frame.text.strip()!r}")
+            BARGE.backchannel()
+            return
+        await self.push_frame(frame, direction)
+
+
 class BargeInTrace:
     """What it took to talk over voice (#30), in the log as [barge] lines. It changes nothing.
 
@@ -544,6 +658,10 @@ class BargeInTrace:
             self._event("late", f"late: voice finished speaking before it heard you, {self._summary(s)}", **s)
         self._reset()
 
+    def backchannel(self):
+        """What the VAD heard was only a backchannel: voice speaking on is meant, not an interruption that never came."""
+        self._heard_at = None
+
     def restarted(self, why: str):
         """The VAD's params are about to be set again while it counts your speech: its count starts over."""
         if self._start is not None:
@@ -594,7 +712,8 @@ class BargeInGate(FrameProcessor):
 
     Echo cancellation leaves a quiet residue of our own voice that Silero still scores as
     speech (measured: smoothed volume up to ~0.74). While the bot talks, only louder, more
-    confident speech counts as the user, so the assistant doesn't interrupt itself.
+    confident speech counts as the user, so the assistant doesn't interrupt itself. What the
+    VAD hears then doesn't stop voice by itself: KeepTalkingStart decides (#67).
     """
 
     def __init__(self, vad: VADAnalyzer, **kwargs):
