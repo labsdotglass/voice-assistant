@@ -9,7 +9,7 @@ Talk to Claude Code out loud, and it talks back. Type `/talk` in the Claude desk
 
 It's not dictation. Claude Code's built-in `/voice` turns your speech into a prompt. Voice Assistant is a conversation partner that sits beside your session:
 
-- **Open mic.** No push-to-talk. Echo cancellation lets you talk over it on speakers.
+- **Open mic.** No push-to-talk. Echo cancellation lets you talk over it on speakers. A "mm-hm" or "okay" while it talks doesn't stop it; anything more does.
 - **Answers out loud.** It explains what the session did, reads out its questions, and tells you when work finishes.
 - **Passes work on.** "Fix the login test and run the suite" goes to the session in your words; while it's busy, voice queues the next request.
 - **Only your voice.** After it learns your voice, other people in the room are ignored.

@@ -47,7 +47,6 @@ from pipecat.services.kokoro.tts import KokoroTTSService
 from pipecat.services.whisper.stt import MLXModel, WhisperSTTServiceMLX
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_mute import AlwaysUserMuteStrategy
-from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 import failure
 import first_run
@@ -59,7 +58,7 @@ from interim import InterimTranscriber, SaidSoFar, load_speech_models, set_draft
 from mic_gate import MicGate
 from hebrew_voice import KokoroAnyLanguage, load_fast_hebrew, load_fast_kokoro
 from speaker import CAPTURE, SKIPPED, VOICEPRINT, EnrollPhrases, should_offer, SpeakerCheck, SpeakerGate, Verdict, VoicePrint, load_encoder
-from helper_transport import HANDOFF, HANDOFF_ENV, BargeInGate, HallucinationFilter, HelperAudioTransport, QuestionEndsTurn, TracingVAD, WhisperKeepingYou
+from helper_transport import HANDOFF, HANDOFF_ENV, BackchannelFilter, BargeInGate, HallucinationFilter, HelperAudioTransport, TracingVAD, WhisperKeepingYou, turn_strategies
 from dropped import DROPS
 from mute import MUTE
 from talker import ENDING, ENROLLING, FEED, FIRST_RUN, FIRST_TOUR, GREETING_RELEASED, RESTART, VOICE_STATE, mark_restart, restart_reason, MENU, TOUR_OPEN, tour_is_open, NEW_SESSION, OUTBOX, PROGRESS_OFF, SPEECH_READY, TASKS, VOICE_READY, Talker, VoiceStateReporter, emit, set_pass_on
@@ -494,7 +493,7 @@ async def main(socket_path: str, aec: bool, headphones: bool, restart: str | Non
         LLMContext(),
         user_params=LLMUserAggregatorParams(
             vad_analyzer=vad,
-            user_turn_strategies=UserTurnStrategies(stop=[QuestionEndsTurn()]),  # a question ends the turn
+            user_turn_strategies=turn_strategies(),  # a backchannel doesn't stop voice; a question ends the turn
             # Without echo cancellation Whisper would hear the assistant, so mute the mic while it talks.
             user_mute_strategies=[] if aec or headphones else [AlwaysUserMuteStrategy()],
         ),
@@ -508,6 +507,7 @@ async def main(socket_path: str, aec: bool, headphones: bool, restart: str | Non
             stt,
             *speaker[1:],  # EnrollPhrases: while it learns your voice, keeps the phrases it recognizes; SpeakerGate: drops what another voice said
             HallucinationFilter(verdict),  # "okay" from nowhere; not when the voice check matched you
+            BackchannelFilter(),  # "mm-hm" said over voice: it keeps talking, and nothing answers it (#67)
             SaidSoFar(),  # the draft bubble keeps each finished piece of your turn
             BargeInGate(vad),
             aggregators.user(),
